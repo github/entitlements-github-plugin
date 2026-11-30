@@ -48,8 +48,8 @@ describe Entitlements::Service::GitHub do
       }
     end
 
-    it "queries GraphQL and converts Enum to Entitlements key" do
-      expect(subject).to receive(:members_and_roles_from_rest).and_return(members_and_roles)
+    it "converts Enum to Entitlements key" do
+      expect(subject).to receive(:members_and_roles_from_api).and_return(members_and_roles)
       expect(subject.org_members).to eq(
                                        "alice" => "member", "bob" => "admin", "charles" => "member", "david" => "member"
                                      )
@@ -102,7 +102,7 @@ describe Entitlements::Service::GitHub do
       it "returns false" do
         cache[:predictive_state] = { by_dn: { admin_dn => { members: admins, metadata: nil } }, invalid: Set.new }
 
-        expect(subject).to receive(:members_and_roles_from_rest).and_return(answer)
+        expect(subject).to receive(:members_and_roles_from_api).and_return(answer)
 
         expect(subject.org_members_from_predictive_cache?).to eq(false)
       end
@@ -112,7 +112,7 @@ describe Entitlements::Service::GitHub do
       it "returns true" do
         cache[:predictive_state] = { by_dn: { admin_dn => { members: admins, metadata: nil }, member_dn => { members:, metadata: nil } }, invalid: Set.new }
 
-        expect(subject).not_to receive(:members_and_roles_from_rest)
+        expect(subject).not_to receive(:members_and_roles_from_api)
 
         expect(subject.org_members_from_predictive_cache?).to eq(true)
       end
@@ -136,7 +136,7 @@ describe Entitlements::Service::GitHub do
       answer_2 = answer.dup
       answer_2["ragamuffin"] = "ADMIN"
 
-      expect(subject).to receive(:members_and_roles_from_rest).and_return(answer_2)
+      expect(subject).to receive(:members_and_roles_from_api).and_return(answer_2)
       expect(logger).to receive(:debug).with("Invalidating cache entries for cn=(admin|member),ou=kittensinc,ou=GitHub,dc=github,dc=fake")
       expect(logger).to receive(:debug).with("members(cn=admin,ou=kittensinc,ou=GitHub,dc=github,dc=fake): DN has been marked invalid in cache")
       expect(logger).to receive(:debug).with("members(cn=member,ou=kittensinc,ou=GitHub,dc=github,dc=fake): DN has been marked invalid in cache")
@@ -144,7 +144,7 @@ describe Entitlements::Service::GitHub do
       subject.invalidate_org_members_predictive_cache
 
       # Check that the re-read has occurred and the correct result is achieved.
-      expect(subject).not_to receive(:members_and_roles_from_graphql) # Should already be in object's cache
+      expect(subject).not_to receive(:members_and_roles_from_api) # Should already be in object's cache
       expect(subject.org_members).to eq(answer_2.map { |k, v| [k, v.downcase] }.to_h)
     end
   end
@@ -160,7 +160,7 @@ describe Entitlements::Service::GitHub do
       it "logs and returns data from cache" do
         cache[:predictive_state] = { by_dn: { admin_dn => { members: Set.new(admins), metadata: nil }, member_dn => { members: Set.new(members), metadata: nil } }, invalid: Set.new }
 
-        expect(subject).not_to receive(:members_and_roles_from_rest)
+        expect(subject).not_to receive(:members_and_roles_from_api)
         expect(logger).to receive(:debug).with("Loading organization members and roles for kittensinc from cache")
 
         result = subject.send(:members_and_roles_from_graphql_or_cache)
@@ -169,16 +169,134 @@ describe Entitlements::Service::GitHub do
     end
 
     context "with data in cache invalid" do
-      it "calls members_and_roles_from_graphql" do
+      it "calls members_and_roles_from_api" do
         cache[:predictive_state] = { by_dn: {}, invalid: Set.new }
 
         expect(logger).to receive(:debug).with("members(#{admin_dn}): DN does not exist in cache")
         expect(logger).to receive(:debug).with("members(#{member_dn}): DN does not exist in cache")
-        expect(subject).to receive(:members_and_roles_from_rest).and_return(answer)
+        expect(subject).to receive(:members_and_roles_from_api).and_return(answer)
 
         result = subject.send(:members_and_roles_from_graphql_or_cache)
         expect(result).to eq([answer, false])
       end
+    end
+  end
+
+  describe "#members_and_roles_from_api" do
+    let(:answer) { { "monalisa" => "ADMIN" } }
+
+    it "uses GraphQL when GITHUB_RUN_ID is set" do
+      stub_const("ENV", ENV.to_h.merge("GITHUB_RUN_ID" => "12345"))
+      expect(subject).to receive(:members_and_roles_from_graphql).and_return(answer)
+      expect(subject).not_to receive(:members_and_roles_from_rest)
+      expect(subject.send(:members_and_roles_from_api)).to eq(answer)
+    end
+
+    it "uses REST when GITHUB_RUN_ID is not set" do
+      stub_const("ENV", ENV.to_h.except("GITHUB_RUN_ID", "ENTITLEMENTS_PARALLEL_ORG_MEMBERS"))
+      expect(subject).to receive(:members_and_roles_from_rest).and_return(answer)
+      expect(subject).not_to receive(:members_and_roles_from_graphql)
+      expect(subject.send(:members_and_roles_from_api)).to eq(answer)
+    end
+
+    it "uses REST for a .ghe.com org when GITHUB_RUN_ID is set" do
+      stub_const("ENV", ENV.to_h.merge("GITHUB_RUN_ID" => "12345").except("ENTITLEMENTS_PARALLEL_ORG_MEMBERS"))
+      ghe_com = described_class.new(
+        addr: "https://api.kittensinc.ghe.com",
+        org: "kittensinc",
+        token: "GoPackGo",
+        ou: "ou=kittensinc,ou=GitHub,dc=github,dc=fake"
+      )
+      expect(ghe_com).to receive(:members_and_roles_from_rest).and_return(answer)
+      expect(ghe_com).not_to receive(:members_and_roles_from_graphql)
+      expect(ghe_com.send(:members_and_roles_from_api)).to eq(answer)
+    end
+
+    it "uses parallel REST when ENTITLEMENTS_PARALLEL_ORG_MEMBERS is set" do
+      stub_const("ENV", ENV.to_h.except("GITHUB_RUN_ID").merge("ENTITLEMENTS_PARALLEL_ORG_MEMBERS" => "1"))
+      expect(subject).to receive(:members_and_roles_from_rest_in_parallel).and_return(answer)
+      expect(subject).not_to receive(:members_and_roles_from_rest)
+      expect(subject.send(:members_and_roles_from_api)).to eq(answer)
+    end
+  end
+
+  describe "#members_and_roles_from_rest_in_parallel" do
+    let(:members_url) { "https://github.fake/api/v3/orgs/kittensinc/members" }
+
+    def stub_members_page(role, page, logins, last_page: nil)
+      headers = { "Content-Type" => "application/json" }
+      headers["Link"] = "<#{members_url}?page=#{last_page}&per_page=100&role=#{role}>; rel=\"last\"" if last_page
+      stub_request(:get, members_url).
+        with(query: { "role" => role, "page" => page.to_s, "per_page" => "100" }).
+        to_return(status: 200, headers:, body: JSON.generate(logins.map { |login| { login: } }))
+    end
+
+    it "fetches all pages and returns the expected hash" do
+      stub_members_page("admin", 1, %w[Monalisa])
+      stub_members_page("member", 1, %w[ocicat blackmanx], last_page: 10)
+      (2..10).each { |page| stub_members_page("member", page, ["cat#{page}"]) }
+
+      result = subject.send(:members_and_roles_from_rest_in_parallel)
+      expected = { "monalisa" => "ADMIN", "ocicat" => "MEMBER", "blackmanx" => "MEMBER" }
+      (2..10).each { |page| expected["cat#{page}"] = "MEMBER" }
+      expect(result).to eq(expected)
+    end
+
+    it "uses at most REST_THREADS threads" do
+      stub_members_page("admin", 1, [])
+      stub_members_page("member", 1, %w[ocicat], last_page: 20)
+      (2..20).each { |page| stub_members_page("member", page, ["cat#{page}"]) }
+
+      expect(Thread).to receive(:new).exactly(described_class::REST_THREADS).times.and_call_original
+      result = subject.send(:members_and_roles_from_rest_in_parallel)
+      expect(result.size).to eq(20)
+    end
+
+    it "returns an empty hash for an empty organization" do
+      stub_members_page("admin", 1, [])
+      stub_members_page("member", 1, [])
+
+      expect(Thread).not_to receive(:new)
+      expect(subject.send(:members_and_roles_from_rest_in_parallel)).to eq({})
+    end
+
+    it "raises if a page keeps failing" do
+      stub_members_page("admin", 1, [])
+      stub_members_page("member", 1, %w[ocicat], last_page: 2)
+      stub_request(:get, members_url).
+        with(query: { "role" => "member", "page" => "2", "per_page" => "100" }).
+        to_return(status: 403, headers: { "Content-Type" => "application/json" }, body: JSON.generate(message: "You have exceeded a secondary rate limit."))
+
+      expect { subject.send(:members_and_roles_from_rest_in_parallel) }.to raise_error(Octokit::TooManyRequests)
+    end
+
+    it "stops fetching pages after a page fails" do
+      stub_members_page("admin", 1, [])
+      stub_members_page("member", 1, %w[ocicat], last_page: 20)
+      stub_request(:get, members_url).
+        with(query: hash_including("role" => "member")).
+        to_return(status: 403, headers: { "Content-Type" => "application/json" }, body: JSON.generate(message: "You have exceeded a secondary rate limit."))
+      stub_members_page("member", 1, %w[ocicat], last_page: 20)
+
+      queue = nil
+      allow(Queue).to receive(:new).and_wrap_original { |m| queue = m.call }
+
+      expect { subject.send(:members_and_roles_from_rest_in_parallel) }.to raise_error(Octokit::TooManyRequests)
+      expect(queue).to be_empty
+    end
+
+    it "falls back to sequential pagination when rel=last is missing" do
+      stub_members_page("admin", 1, [])
+      stub_request(:get, members_url).
+        with(query: { "role" => "member", "page" => "1", "per_page" => "100" }).
+        to_return(status: 200, headers: { "Content-Type" => "application/json", "Link" => "<#{members_url}?page=2&per_page=100&role=member>; rel=\"next\"" }, body: JSON.generate([{ login: "ocicat" }]))
+      stub_request(:get, members_url).
+        with(query: { "role" => "member", "per_page" => "100" }).
+        to_return(status: 200, headers: { "Content-Type" => "application/json", "Link" => "<#{members_url}?page=2&per_page=100&role=member>; rel=\"next\"" }, body: JSON.generate([{ login: "ocicat" }]))
+      stub_members_page("member", 2, %w[blackmanx])
+
+      expect(Thread).not_to receive(:new)
+      expect(subject.send(:members_and_roles_from_rest_in_parallel)).to eq({ "ocicat" => "MEMBER", "blackmanx" => "MEMBER" })
     end
   end
 
@@ -213,6 +331,20 @@ describe Entitlements::Service::GitHub do
         stub_request(:post, "https://github.fake/api/v3/graphql").to_return(status: 404)
         expect(logger).to receive(:fatal).with(/Abort due to GraphQL failure on /)
         expect { subject.send(:members_and_roles_from_graphql) }.to raise_error(/GraphQL query failure/)
+      end
+    end
+
+    context "more pages than allowed" do
+      it "raises instead of returning a partial result" do
+        allow(subject).to receive(:max_graphql_results).and_return(3)
+        allow(subject).to receive(:max_graphql_pages).and_return(1)
+
+        stub_request(:post, "https://github.fake/api/v3/graphql").
+          with(body: /\(first: 3\)/).
+          to_return(status: 200, body: File.read(fixture("graphql-output/organization-members-page1.json")))
+
+        expect(logger).to receive(:fatal).with("Abort reading organization members of kittensinc: more than 1 pages of results")
+        expect { subject.send(:members_and_roles_from_graphql) }.to raise_error("GraphQL pagination limit exceeded")
       end
     end
   end
@@ -315,6 +447,20 @@ describe Entitlements::Service::GitHub do
         expect { subject.send(:pending_members_from_graphql) }.to raise_error(/GraphQL query failure/)
       end
     end
+
+    context "more pages than allowed" do
+      it "raises instead of returning a partial result" do
+        allow(subject).to receive(:max_graphql_results).and_return(3)
+        allow(subject).to receive(:max_graphql_pages).and_return(1)
+
+        stub_request(:post, "https://github.fake/api/v3/graphql").
+          with(body: /\(first: 3\)/).
+          to_return(status: 200, body: File.read(fixture("graphql-output/pending-members-page1.json")))
+
+        expect(logger).to receive(:fatal).with("Abort reading pending members of kittensinc: more than 1 pages of results")
+        expect { subject.send(:pending_members_from_graphql) }.to raise_error("GraphQL pagination limit exceeded")
+      end
+    end
   end
 
   describe "#graphql_http_post" do
@@ -340,9 +486,9 @@ describe Entitlements::Service::GitHub do
       expect(replacement_http).to receive(:start)
       expect(replacement_http).to receive(:request).and_return(response)
       expect_any_instance_of(Object).to receive(:sleep).with(1).once
-      expect(logger).to receive(:error).
-        with("Caught Net::ReadTimeout POSTing to https://github.fake/api/v3/graphql: Net::ReadTimeout with \"execution expired\"")
-      expect(logger).to receive(:warn).
+      expect(logger).to receive(:warn).ordered.
+        with("Net::ReadTimeout Net::ReadTimeout with \"execution expired\"")
+      expect(logger).to receive(:warn).ordered.
         with("GraphQL failed on try 1 of 3. Will retry.")
 
       expect(subject.send(:graphql_http_post, query)).to eq(code: 200, data: answer)
@@ -412,6 +558,33 @@ describe Entitlements::Service::GitHub do
       end
     end
 
+    context "run id header" do
+      let(:http) { Net::HTTP.new("github.fake", 443) }
+      let(:response) { instance_double(Net::HTTPOK, code: "200", body: "{}") }
+
+      before { subject.instance_variable_set(:@graphql_http, http) }
+
+      it "sends the CI run id when GITHUB_RUN_ID is set" do
+        stub_const("ENV", ENV.to_h.merge("GITHUB_RUN_ID" => "12345"))
+        expect(http).to receive(:request) do |request|
+          expect(request["X-Entitlements-Run-Id"]).to eq("12345")
+          response
+        end
+
+        subject.send(:graphql_http_post_real, "nonsense")
+      end
+
+      it "omits the header when GITHUB_RUN_ID is not set" do
+        stub_const("ENV", ENV.to_h.except("GITHUB_RUN_ID"))
+        expect(http).to receive(:request) do |request|
+          expect(request.key?("X-Entitlements-Run-Id")).to be(false)
+          response
+        end
+
+        subject.send(:graphql_http_post_real, "nonsense")
+      end
+    end
+
     it "discards a failed connection so the next request reconnects" do
       answer = { "foo" => "bar" }
       response = instance_double(Net::HTTPOK, code: "200", body: JSON.generate(answer))
@@ -448,6 +621,14 @@ describe Entitlements::Service::GitHub do
       stub_request(:post, "https://github.fake/api/v3/graphql").to_return(status: 200, body: JSON.generate(answer))
       response = subject.send(:graphql_http_post_real, "nonsense")
       expect(response).to eq(code: 200, data: answer)
+    end
+
+    it "logs at warn and returns a retryable response for a read timeout" do
+      timeout = Net::ReadTimeout.new
+      stub_request(:post, "https://github.fake/api/v3/graphql").to_raise(timeout)
+      expect(logger).to receive(:warn).with("#{timeout.class} #{timeout.message}")
+      response = subject.send(:graphql_http_post_real, "nonsense")
+      expect(response).to eq(code: 500, data: nil)
     end
 
     it "logs at error and returns code=500 and exception message for an unhandled exception" do

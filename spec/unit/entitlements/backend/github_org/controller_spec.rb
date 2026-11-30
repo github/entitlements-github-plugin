@@ -602,7 +602,7 @@ describe Entitlements::Backend::GitHubOrg::Controller do
         allow(Entitlements::Data::Groups::Calculated).to receive(:read).with(org1_member_dn).and_return(org1_member_group)
 
         service = subject.send(:provider).github
-        expect(service).to receive(:members_and_roles_from_rest).and_return(answer2)
+        expect(service).to receive(:members_and_roles_from_api).and_return(answer2)
         expect(service).to receive(:pending_members).exactly(2).times.and_return(Set.new)
 
         expect(logger).to receive(:debug).with("Loading organization members and roles for kittensinc from cache")
@@ -815,6 +815,25 @@ describe Entitlements::Backend::GitHubOrg::Controller do
       expect(logger).to receive(:debug).exactly(2).times
       expect(logger).to receive(:warn).with("DID NOT APPLY: Changes not needed to cn=kittens,ou=Github,dc=kittens,dc=net")
       subject.apply(action)
+    end
+  end
+
+  describe "#prefetch" do
+    before do
+      allow(subject).to receive(:provider).and_return(provider)
+      allow(subject).to receive(:existing_groups)
+    end
+
+    it "fetches pending members when ENTITLEMENTS_PREFETCH_PENDING_MEMBERS is set" do
+      stub_const("ENV", ENV.to_h.merge("ENTITLEMENTS_PREFETCH_PENDING_MEMBERS" => "1"))
+      expect(provider).to receive(:pending_members)
+      subject.prefetch
+    end
+
+    it "does not fetch pending members when ENTITLEMENTS_PREFETCH_PENDING_MEMBERS is not set" do
+      stub_const("ENV", ENV.to_h.except("ENTITLEMENTS_PREFETCH_PENDING_MEMBERS"))
+      expect(provider).not_to receive(:pending_members)
+      subject.prefetch
     end
   end
 

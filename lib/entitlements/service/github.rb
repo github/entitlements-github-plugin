@@ -15,10 +15,14 @@ module Entitlements
 
       # This is a limitation of the GitHub API
       MAX_GRAPHQL_RESULTS = 100
+      MAX_GRAPHQL_PAGES = 100
 
       # Retries to smooth over transient network blips
       MAX_GRAPHQL_RETRIES = 3
       WAIT_BETWEEN_GRAPHQL_RETRIES = 1
+
+      # Threads used to fetch REST pages in parallel
+      REST_THREADS = 8
 
       attr_reader :addr, :org, :token, :ou, :ignore_not_found
 
@@ -168,21 +172,29 @@ module Entitlements
       # Returns an Octokit client object.
       Contract C::None => Octokit::Client
       def octokit
-        @octokit ||= begin
-          client = Octokit::Client.new(access_token: token)
-          middleware = Octokit::Default.middleware.dup
-          middleware.adapter :net_http_persistent
-          client.middleware = middleware
-          client.api_endpoint = addr if addr
-          client.auto_paginate = true
-          client.per_page = 100
-          Entitlements.logger.debug "Setting up GitHub API connection to #{client.api_endpoint}"
-          client
-        end
+        @octokit ||= new_octokit(auto_paginate: true)
+      end
+
+      # Build a new octokit client.
+      #
+      # auto_paginate - Boolean to follow pagination automatically
+      #
+      # Returns an Octokit client object.
+      Contract C::KeywordArgs[auto_paginate: C::Bool] => Octokit::Client
+      def new_octokit(auto_paginate:)
+        client = Octokit::Client.new(access_token: token)
+        middleware = Octokit::Default.middleware.dup
+        middleware.adapter :net_http_persistent
+        client.middleware = middleware
+        client.api_endpoint = addr if addr
+        client.auto_paginate = auto_paginate
+        client.per_page = 100
+        Entitlements.logger.debug "Setting up GitHub API connection to #{client.api_endpoint}"
+        client
       end
 
       # Get data from the predictive updates cache if it's available and valid, or else get it
-      # from GraphQL API. This is a shim between readers and `members_and_roles_from_graphql`.
+      # from the API. This is a shim between readers and `members_and_roles_from_api`.
       #
       # Takes no parameters.
       #
@@ -193,13 +205,28 @@ module Entitlements
         member_from_cache = Entitlements::Data::Groups::Cached.members("cn=member,#{ou}")
 
         # If we do not have *both* admins and members, we need to call the API
-        return [members_and_roles_from_rest, false] unless admin_from_cache && member_from_cache
+        return [members_and_roles_from_api, false] unless admin_from_cache && member_from_cache
 
         # Convert the Sets of strings into the expected hash structure.
         Entitlements.logger.debug "Loading organization members and roles for #{org} from cache"
         result = admin_from_cache.map { |uid| [uid, "ADMIN"] }.to_h
         result.merge! member_from_cache.map { |uid| [uid, "MEMBER"] }.to_h
         [result, true]
+      end
+
+      # Use GraphQL in GitHub Actions, where entitlements-caches can answer it, and REST elsewhere.
+      # .ghe.com orgs are not served by entitlements-caches, so they always use REST.
+      # Set ENTITLEMENTS_PARALLEL_ORG_MEMBERS to fetch REST pages in parallel.
+      #
+      # Takes no parameters.
+      #
+      # Returns Hash of { "username" => "ROLE" } where "ROLE" is from GraphQL Enum.
+      Contract C::None => C::HashOf[String => String]
+      def members_and_roles_from_api
+        return members_and_roles_from_graphql if ENV["GITHUB_RUN_ID"] && !graphql_uri.host.end_with?(".ghe.com")
+        return members_and_roles_from_rest_in_parallel if ENV["ENTITLEMENTS_PARALLEL_ORG_MEMBERS"]
+
+        members_and_roles_from_rest
       end
 
       # Query GraphQL API to get a list of members and their roles.
@@ -215,8 +242,9 @@ module Entitlements
         result = {}
         sanity_counter = 0
 
-        while sanity_counter < 100
+        loop do
           sanity_counter += 1
+          raise_if_too_many_pages(sanity_counter, "organization members of #{org}")
           first_str = cursor.nil? ? "first: #{max_graphql_results}" : "first: #{max_graphql_results}, after: \"#{cursor}\""
           query = "{
             organization(login: \"#{org}\") {
@@ -281,6 +309,74 @@ module Entitlements
         result
       end
 
+      # Same as members_and_roles_from_rest, but fetches pages in parallel.
+      #
+      # Takes no parameters.
+      #
+      # Returns Hash of { "username" => "ROLE" } where "ROLE" is ADMIN or MEMBER
+      Contract C::None => C::HashOf[String => String]
+      def members_and_roles_from_rest_in_parallel
+        Entitlements.logger.debug "Loading organization members and roles for #{org} in parallel"
+        result = {}
+
+        organization_members_in_parallel("admin").each do |member|
+          result[member[:login].downcase] = "ADMIN"
+        end
+
+        organization_members_in_parallel("member").each do |member|
+          result[member[:login].downcase] = "MEMBER"
+        end
+
+        result
+      end
+
+      # Fetch the first page of organization members for a role, then the remaining pages
+      # using up to REST_THREADS threads.
+      #
+      # role - String with the role ("admin" or "member")
+      #
+      # Returns Array of member resources.
+      Contract String => C::ArrayOf[C::Any]
+      def organization_members_in_parallel(role)
+        client = new_octokit(auto_paginate: false)
+        first_page = Retryable.with_context(:default) do
+          client.organization_members(org, { role:, page: 1 })
+        end
+
+        rels = client.last_response.rels
+        # GitHub can omit rel="last", so fall back to fetching one page at a time.
+        if rels[:next] && !rels[:last]
+          return Retryable.with_context(:default) do
+            octokit.organization_members(org, { role: })
+          end
+        end
+
+        last_page = rels[:last] ? URI.decode_www_form(URI(rels[:last].href).query).to_h.fetch("page").to_i : 1
+        pages = Queue.new
+        (2..last_page).each { |page| pages << page }
+        pages.close
+
+        threads = Array.new([REST_THREADS, last_page - 1].min) do
+          Thread.new do
+            Thread.current.report_on_exception = false
+            thread_client = new_octokit(auto_paginate: false)
+            members = []
+            while (page = pages.pop)
+              members.concat(Retryable.with_context(:default) do
+                thread_client.organization_members(org, { role:, page: })
+              end)
+            end
+            members
+          rescue StandardError
+            # Stop the other threads from fetching more pages.
+            pages.clear
+            raise
+          end
+        end
+
+        first_page + threads.flat_map(&:value)
+      end
+
       # Query GraphQL API to get a list of pending members for the organization.
       #
       # Takes no parameters.
@@ -294,8 +390,9 @@ module Entitlements
         result = Set.new
         sanity_counter = 0
 
-        while sanity_counter < 100
+        loop do
           sanity_counter += 1
+          raise_if_too_many_pages(sanity_counter, "pending members of #{org}")
           first_str = cursor.nil? ? "first: #{max_graphql_results}" : "first: #{max_graphql_results}, after: \"#{cursor}\""
           query = "{
             organization(login: \"#{org}\") {
@@ -378,6 +475,8 @@ module Entitlements
         request = Net::HTTP::Post.new(uri)
         request.add_field("Authorization", "bearer #{token}")
         request.add_field("Content-Type", "application/json")
+        # Lets a proxy such as entitlements-caches tie each request to a CI run.
+        request.add_field("X-Entitlements-Run-Id", ENV["GITHUB_RUN_ID"]) if ENV["GITHUB_RUN_ID"]
         request.body = JSON.generate("query" => query)
 
         begin
@@ -392,23 +491,29 @@ module Entitlements
             return { code: response.code.to_i, data: { "body" => response.body } }
           end
 
-          begin
-            data = JSON.parse(response.body)
-            if data.key?("errors")
-              # Synthesized 500 below triggers a retry, so log at WARN. Note: some GraphQL
-              # `errors` are permanent (bad query, auth, schema). The retry wrapper's final
-              # "Giving up" ERROR will surface persistent cases.
-              Entitlements.logger.warn "Errors reported: #{data['errors'].inspect}"
-              return { code: 500, data: }
-            end
-            { code: response.code.to_i, data: }
-          rescue JSON::ParserError => e
-            # JSON parse errors mean the API returned something we can't interpret. The
-            # synthesized 500 below triggers a retry, but the cause is more likely a real
-            # protocol/server problem than a transient network blip, so log at ERROR.
-            Entitlements.logger.error "#{e.class} #{e.message}: #{response.body.inspect}"
-            { code: 500, data: { "body" => response.body } }
+          data = JSON.parse(response.body)
+          if data.key?("errors")
+            # Synthesized 500 below triggers a retry, so log at WARN. Note: some GraphQL
+            # `errors` are permanent (bad query, auth, schema). The retry wrapper's final
+            # "Giving up" ERROR will surface persistent cases.
+            Entitlements.logger.warn "Errors reported: #{data['errors'].inspect}"
+            return { code: 500, data: }
           end
+
+          { code: response.code.to_i, data: }
+
+        rescue Net::ReadTimeout => e
+          # Defend against network blips, those can be safely retried via the
+          # synthesized 500 below, so log at WARN.
+          reset_graphql_http
+          Entitlements.logger.warn "#{e.class} #{e.message}"
+          { code: 500, data: nil }
+        rescue JSON::ParserError => e
+          # JSON parse errors mean the API returned something we can't interpret. The
+          # synthesized 500 below triggers a retry, but the cause is more likely a real
+          # protocol/server problem than a transient network blip, so log at ERROR.
+          Entitlements.logger.error "#{e.class} #{e.message}: #{response.body.inspect}"
+          { code: 500, data: { "body" => response.body } }
         rescue => e
           # Catch-all for any unexpected exception (network blip OR local code bug).
           # We retry below via the synthesized 500, but log at ERROR because this
@@ -470,6 +575,35 @@ module Entitlements
         MAX_GRAPHQL_RESULTS
       end
       # :nocov:
+
+      # Helper method: Determine the maximum number of pages to read from a paginated
+      # GraphQL query. Stubbed in tests.
+      #
+      # Takes no arguments.
+      #
+      # Returns an Integer.
+      # :nocov:
+      Contract C::None => Integer
+      def max_graphql_pages
+        MAX_GRAPHQL_PAGES
+      end
+      # :nocov:
+
+      # Helper method: Raise rather than return a truncated result when a paginated
+      # GraphQL query needs more pages than allowed. A partial list of members would
+      # cause entitlements to skip removals for anyone not returned.
+      #
+      # page - Integer number of the page about to be requested.
+      # what - String describing what is being read, for the error message.
+      #
+      # Returns nothing.
+      Contract Integer, String => nil
+      def raise_if_too_many_pages(page, what)
+        return if page <= max_graphql_pages
+
+        Entitlements.logger.fatal "Abort reading #{what}: more than #{max_graphql_pages} pages of results"
+        raise "GraphQL pagination limit exceeded"
+      end
     end
   end
 end
