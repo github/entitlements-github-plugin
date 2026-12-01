@@ -355,12 +355,20 @@ module Entitlements
         # future if this gets more widely used, consider one of the graphql client
         # gems, such as https://github.com/github/graphql-client.)
         #
+        # When ENTITLEMENTS_PARALLEL_ORG_MEMBERS is set, .ghe.com teams are read over REST instead,
+        # with member pages fetched in parallel.
+        #
         # team_slug - Identifier of the team to retrieve.
         #
         # Returns a data structure with team data.
         Contract String => { members: C::ArrayOf[String], team_id: Integer, parent_team_name: C::Or[String, nil],
                              roles: C::HashOf[String => String] }
         def graphql_team_data(team_slug)
+          if ENV["ENTITLEMENTS_PARALLEL_ORG_MEMBERS"] && graphql_uri.host.end_with?(".ghe.com")
+            rest_data = rest_team_data_in_parallel(team_slug)
+            return rest_data if rest_data
+          end
+
           cursor = nil
           team_id = nil
           parent_team_name = nil
@@ -422,6 +430,46 @@ module Entitlements
           end
 
           { members: result, team_id:, parent_team_name:, roles: }
+        end
+
+        # Read the members of a team over REST, fetching member pages in parallel. The REST member
+        # list also includes members of child teams, so teams with child teams are left to GraphQL.
+        #
+        # team_slug - Identifier of the team to retrieve.
+        #
+        # Returns the same data structure as graphql_team_data, or nil if the team has child teams.
+        Contract String => C::Maybe[{ members: C::ArrayOf[String], team_id: Integer, parent_team_name: C::Or[String, nil],
+                                      roles: C::HashOf[String => String] }]
+        def rest_team_data_in_parallel(team_slug)
+          team_path = "orgs/#{org}/teams/#{team_slug}"
+
+          begin
+            team = Retryable.with_context(:default, not: [Octokit::NotFound]) do
+              octokit.get(team_path)
+            end
+          rescue Octokit::NotFound
+            raise TeamNotFound, "Requested team #{team_slug} does not exist in #{org}!"
+          end
+
+          child_teams = Retryable.with_context(:default) do
+            octokit.get("#{team_path}/teams", per_page: 1)
+          end
+          if child_teams.any?
+            Entitlements.logger.debug "Team #{org}/#{team_slug} has child teams, reading it with GraphQL"
+            return nil
+          end
+
+          members = rest_pages_in_parallel(->(client, options) { client.paginate("#{team_path}/members", options) })
+          maintainers = rest_pages_in_parallel(lambda do |client, options|
+            client.paginate("#{team_path}/members", { role: "maintainer", **options })
+          end)
+
+          logins = members.map { |member| member[:login].downcase }.uniq
+          maintainer_logins = maintainers.map { |member| member[:login].downcase }.to_set
+          roles = logins.to_h { |login| [login, maintainer_logins.include?(login) ? "maintainer" : "member"] }
+          parent_team_name = team[:parent] && team[:parent][:slug]
+
+          { members: logins, team_id: team[:id], parent_team_name:, roles: }
         end
 
         # Ensure that the given team ID actually matches up to the team slug on GitHub. This is in place

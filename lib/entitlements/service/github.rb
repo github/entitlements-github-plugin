@@ -330,24 +330,34 @@ module Entitlements
         result
       end
 
-      # Fetch the first page of organization members for a role, then the remaining pages
-      # using up to REST_THREADS threads.
+      # Fetch all organization members for a role, fetching pages in parallel.
       #
       # role - String with the role ("admin" or "member")
       #
       # Returns Array of member resources.
       Contract String => C::ArrayOf[C::Any]
       def organization_members_in_parallel(role)
+        rest_pages_in_parallel(->(client, options) { client.organization_members(org, { role:, **options }) })
+      end
+
+      # Fetch the first page of a paginated REST list, then the remaining pages
+      # using up to REST_THREADS threads.
+      #
+      # fetch_page - Proc called with an Octokit client and a Hash of options, returning the response
+      #
+      # Returns Array of resources.
+      Contract Proc => C::ArrayOf[C::Any]
+      def rest_pages_in_parallel(fetch_page)
         client = new_octokit(auto_paginate: false)
         first_page = Retryable.with_context(:default) do
-          client.organization_members(org, { role:, page: 1 })
+          fetch_page.call(client, { page: 1 })
         end
 
         rels = client.last_response.rels
         # GitHub can omit rel="last", so fall back to fetching one page at a time.
         if rels[:next] && !rels[:last]
           return Retryable.with_context(:default) do
-            octokit.organization_members(org, { role: })
+            fetch_page.call(octokit, {})
           end
         end
 
@@ -360,13 +370,13 @@ module Entitlements
           Thread.new do
             Thread.current.report_on_exception = false
             thread_client = new_octokit(auto_paginate: false)
-            members = []
+            responses = {}
             while (page = pages.pop)
-              members.concat(Retryable.with_context(:default) do
-                thread_client.organization_members(org, { role:, page: })
-              end)
+              responses[page] = Retryable.with_context(:default) do
+                fetch_page.call(thread_client, { page: })
+              end
             end
-            members
+            responses
           rescue StandardError
             # Stop the other threads from fetching more pages.
             pages.clear
@@ -374,7 +384,9 @@ module Entitlements
           end
         end
 
-        first_page + threads.flat_map(&:value)
+        # Threads pick up pages in any order, so put the pages back in order.
+        responses = threads.map(&:value).reduce({}, :merge)
+        first_page + responses.sort.flat_map { |_page, resources| resources }
       end
 
       # Query GraphQL API to get a list of pending members for the organization.

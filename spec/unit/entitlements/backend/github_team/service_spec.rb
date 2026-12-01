@@ -836,6 +836,119 @@ describe Entitlements::Backend::GitHubTeam::Service do
         )
       end
     end
+
+    context "for a .ghe.com team" do
+      let(:subject) do
+        described_class.new(
+          addr: "https://api.kittensinc.ghe.com",
+          org: "kittensinc",
+          token: "GoPackGo",
+          ou: "ou=kittensinc,ou=GitHub,dc=github,dc=fake"
+        )
+      end
+      let(:team_url) { "https://api.kittensinc.ghe.com/orgs/kittensinc/teams/grumpy-cat" }
+      let(:json) { { "Content-Type" => "application/json" } }
+
+      def stub_members_page(page, logins, last_page: nil, role: nil, &before_response)
+        headers = json.dup
+        headers["Link"] = "<#{team_url}/members?page=#{last_page}&per_page=100>; rel=\"last\"" if last_page
+        query = { "page" => page.to_s, "per_page" => "100" }
+        query["role"] = role if role
+        stub_request(:get, "#{team_url}/members").with(query:).to_return do
+          before_response&.call
+          { status: 200, headers:, body: JSON.generate(logins.map { |login| { login: } }) }
+        end
+      end
+
+      def stub_child_teams(teams)
+        stub_request(:get, "#{team_url}/teams").
+          with(query: { "per_page" => "1" }).
+          to_return(status: 200, headers: json, body: JSON.generate(teams))
+      end
+
+      context "with ENTITLEMENTS_PARALLEL_ORG_MEMBERS set" do
+        before { stub_const("ENV", ENV.to_h.merge("ENTITLEMENTS_PARALLEL_ORG_MEMBERS" => "1")) }
+
+        it "reads members and roles over REST with pages fetched in parallel" do
+          stub_request(:get, team_url).
+            to_return(status: 200, headers: json, body: JSON.generate(id: 593_721, slug: "grumpy-cat", parent: { slug: "cats" }))
+          stub_child_teams([])
+          stub_members_page(1, %w[Highlander blackmanx], last_page: 3)
+          stub_members_page(2, %w[toyger])
+          stub_members_page(3, %w[ocicat])
+          stub_members_page(1, %w[Highlander], role: "maintainer")
+
+          expect(Thread).to receive(:new).twice.and_call_original
+          expect(subject).not_to receive(:graphql_http_post)
+          expect(subject.send(:graphql_team_data, "grumpy-cat")).to eq(
+            members: %w[highlander blackmanx toyger ocicat],
+            team_id: 593_721,
+            parent_team_name: "cats",
+            roles: { "highlander" => "maintainer", "blackmanx" => "member", "toyger" => "member", "ocicat" => "member" }
+          )
+        end
+
+        it "keeps members in page order when pages finish out of order" do
+          stub_const("Entitlements::Service::GitHub::REST_THREADS", 2)
+          stub_request(:get, team_url).
+            to_return(status: 200, headers: json, body: JSON.generate(id: 593_721, slug: "grumpy-cat", parent: nil))
+          stub_child_teams([])
+          page_3_started = Queue.new
+          page_4_done = Queue.new
+          # Page 2 waits until the other thread has taken page 3, and page 3 waits until page 4 is done,
+          # so one thread reads pages 2 and 4 and the other reads page 3.
+          stub_members_page(1, %w[highlander], last_page: 4)
+          stub_members_page(2, %w[blackmanx]) { page_3_started.pop(timeout: 5) }
+          stub_members_page(3, %w[toyger]) do
+            page_3_started << true
+            page_4_done.pop(timeout: 5)
+          end
+          stub_members_page(4, %w[ocicat]) { page_4_done << true }
+          stub_members_page(1, [], role: "maintainer")
+
+          expect(subject.send(:graphql_team_data, "grumpy-cat")[:members]).to eq(%w[highlander blackmanx toyger ocicat])
+        end
+
+        it "uses GraphQL for a team with child teams" do
+          stub_request(:get, team_url).
+            to_return(status: 200, headers: json, body: JSON.generate(id: 593_721, slug: "grumpy-cat", parent: nil))
+          stub_child_teams([{ slug: "grumpy-kitten" }])
+          graphql = JSON.generate("data" => { "organization" => { "team" => { "databaseId" => 593_721, "members" => { "edges" => [
+            { "node" => { "login" => "highlander" }, "role" => "MAINTAINER", "cursor" => "Y3Vyc29yOnYyOpHNNS0=" }
+          ] } } } })
+          stub_request(:post, "https://api.kittensinc.ghe.com/graphql").to_return(status: 200, body: graphql)
+
+          expect(subject.send(:graphql_team_data, "grumpy-cat")).to eq(
+            members: %w[highlander],
+            team_id: 593_721,
+            parent_team_name: nil,
+            roles: { "highlander" => "maintainer" }
+          )
+        end
+
+        it "raises TeamNotFound without retrying when the team does not exist" do
+          stub_request(:get, team_url).
+            to_return(status: 404, headers: json, body: JSON.generate(message: "Not Found"))
+
+          expect do
+            subject.send(:graphql_team_data, "grumpy-cat")
+          end.to raise_error(Entitlements::Backend::GitHubTeam::Service::TeamNotFound,
+                             "Requested team grumpy-cat does not exist in kittensinc!")
+          expect(a_request(:get, team_url)).to have_been_made.once
+        end
+      end
+
+      it "uses GraphQL when ENTITLEMENTS_PARALLEL_ORG_MEMBERS is not set" do
+        stub_const("ENV", ENV.to_h.except("ENTITLEMENTS_PARALLEL_ORG_MEMBERS"))
+        expect(subject).not_to receive(:rest_team_data_in_parallel)
+        empty = JSON.generate("data" => { "organization" => { "team" => nil } })
+        stub_request(:post, "https://api.kittensinc.ghe.com/graphql").to_return(status: 200, body: empty)
+
+        expect do
+          subject.send(:graphql_team_data, "grumpy-cat")
+        end.to raise_error(Entitlements::Backend::GitHubTeam::Service::TeamNotFound)
+      end
+    end
   end
 
   describe "#validate_team_id_and_slug!" do
