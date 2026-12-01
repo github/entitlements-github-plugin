@@ -370,13 +370,13 @@ module Entitlements
           Thread.new do
             Thread.current.report_on_exception = false
             thread_client = new_octokit(auto_paginate: false)
-            resources = []
+            responses = {}
             while (page = pages.pop)
-              resources.concat(Retryable.with_context(:default) do
+              responses[page] = Retryable.with_context(:default) do
                 fetch_page.call(thread_client, { page: })
-              end)
+              end
             end
-            resources
+            responses
           rescue StandardError
             # Stop the other threads from fetching more pages.
             pages.clear
@@ -384,7 +384,9 @@ module Entitlements
           end
         end
 
-        first_page + threads.flat_map(&:value)
+        # Threads pick up pages in any order, so put the pages back in order.
+        responses = threads.map(&:value).reduce({}, :merge)
+        first_page + responses.sort.flat_map { |_page, resources| resources }
       end
 
       # Query GraphQL API to get a list of pending members for the organization.

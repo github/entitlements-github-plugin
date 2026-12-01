@@ -849,12 +849,15 @@ describe Entitlements::Backend::GitHubTeam::Service do
       let(:team_url) { "https://api.kittensinc.ghe.com/orgs/kittensinc/teams/grumpy-cat" }
       let(:json) { { "Content-Type" => "application/json" } }
 
-      def stub_members_page(page, logins, last_page: nil)
+      def stub_members_page(page, logins, last_page: nil, role: nil, &before_response)
         headers = json.dup
         headers["Link"] = "<#{team_url}/members?page=#{last_page}&per_page=100>; rel=\"last\"" if last_page
-        stub_request(:get, "#{team_url}/members").
-          with(query: { "page" => page.to_s, "per_page" => "100" }).
-          to_return(status: 200, headers:, body: JSON.generate(logins.map { |login| { login: } }))
+        query = { "page" => page.to_s, "per_page" => "100" }
+        query["role"] = role if role
+        stub_request(:get, "#{team_url}/members").with(query:).to_return do
+          before_response&.call
+          { status: 200, headers:, body: JSON.generate(logins.map { |login| { login: } }) }
+        end
       end
 
       def stub_child_teams(teams)
@@ -873,9 +876,7 @@ describe Entitlements::Backend::GitHubTeam::Service do
           stub_members_page(1, %w[Highlander blackmanx], last_page: 3)
           stub_members_page(2, %w[toyger])
           stub_members_page(3, %w[ocicat])
-          stub_request(:get, "#{team_url}/members").
-            with(query: { "role" => "maintainer", "per_page" => "100" }).
-            to_return(status: 200, headers: json, body: JSON.generate([{ login: "Highlander" }]))
+          stub_members_page(1, %w[Highlander], role: "maintainer")
 
           expect(Thread).to receive(:new).twice.and_call_original
           expect(subject).not_to receive(:graphql_http_post)
@@ -885,6 +886,27 @@ describe Entitlements::Backend::GitHubTeam::Service do
             parent_team_name: "cats",
             roles: { "highlander" => "maintainer", "blackmanx" => "member", "toyger" => "member", "ocicat" => "member" }
           )
+        end
+
+        it "keeps members in page order when pages finish out of order" do
+          stub_const("Entitlements::Service::GitHub::REST_THREADS", 2)
+          stub_request(:get, team_url).
+            to_return(status: 200, headers: json, body: JSON.generate(id: 593_721, slug: "grumpy-cat", parent: nil))
+          stub_child_teams([])
+          page_3_started = Queue.new
+          page_4_done = Queue.new
+          # Page 2 waits until the other thread has taken page 3, and page 3 waits until page 4 is done,
+          # so one thread reads pages 2 and 4 and the other reads page 3.
+          stub_members_page(1, %w[highlander], last_page: 4)
+          stub_members_page(2, %w[blackmanx]) { page_3_started.pop(timeout: 5) }
+          stub_members_page(3, %w[toyger]) do
+            page_3_started << true
+            page_4_done.pop(timeout: 5)
+          end
+          stub_members_page(4, %w[ocicat]) { page_4_done << true }
+          stub_members_page(1, [], role: "maintainer")
+
+          expect(subject.send(:graphql_team_data, "grumpy-cat")[:members]).to eq(%w[highlander blackmanx toyger ocicat])
         end
 
         it "uses GraphQL for a team with child teams" do

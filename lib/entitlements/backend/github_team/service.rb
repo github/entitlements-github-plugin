@@ -460,9 +460,9 @@ module Entitlements
           end
 
           members = rest_pages_in_parallel(->(client, options) { client.paginate("#{team_path}/members", options) })
-          maintainers = Retryable.with_context(:default) do
-            octokit.paginate("#{team_path}/members", role: "maintainer")
-          end
+          maintainers = rest_pages_in_parallel(lambda do |client, options|
+            client.paginate("#{team_path}/members", { role: "maintainer", **options })
+          end)
 
           logins = members.map { |member| member[:login].downcase }.uniq
           maintainer_logins = maintainers.map { |member| member[:login].downcase }.to_set
